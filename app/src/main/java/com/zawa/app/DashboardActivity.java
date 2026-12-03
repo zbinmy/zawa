@@ -175,22 +175,25 @@ public class DashboardActivity extends Activity {
 
             JSONArray observations = new JSONArray();
             Cursor p = db.rawQuery("SELECT contact, status_kind, status_text, observed_at FROM presence ORDER BY observed_at", null);
-            while (p.moveToNext()) {
-                JSONObject row = new JSONObject();
-                row.put("contact", p.getString(0));
-                row.put("statusKind", p.getString(1));
-                row.put("visibleStatusText", p.getString(2));
-                row.put("observedAt", isoDate(p.getLong(3)));
-                observations.put(row);
+            try {
+                while (p.moveToNext()) {
+                    JSONObject row = new JSONObject();
+                    row.put("contact", p.getString(0));
+                    row.put("statusKind", p.getString(1));
+                    row.put("visibleStatusText", p.getString(2));
+                    row.put("observedAt", isoDate(p.getLong(3)));
+                    observations.put(row);
+                }
+            } finally {
+                p.close();
             }
-            p.close();
             root.put("observations", observations);
         } catch (Exception e) {
             throw new RuntimeException(e);
         } finally {
             s.close();
         }
-        return root.toString(2);
+        return root.toString();
     }
 
     /** SpreadsheetML 2003 is a real Excel-readable workbook and needs no external libraries. */
