@@ -1,7 +1,6 @@
 package com.zawa.app;
 
 import android.app.Activity;
-import android.content.ContentValues;
 import android.content.Intent;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
@@ -21,20 +20,17 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
-import java.util.Map;
-import java.util.TreeMap;
 
 /** Local reports for observations explicitly collected in the foreground monitor. */
 public class DashboardActivity extends Activity {
     private static final int EXPORT_JSON = 71;
     private static final int EXPORT_EXCEL = 72;
     private Store store;
-    private LinearLayout content;
     private TextView summary;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        store = new Store();
+        store = new Store(this);
         buildUi();
         refresh();
     }
@@ -59,7 +55,7 @@ public class DashboardActivity extends Activity {
 
     private void buildUi() {
         ScrollView scroll = new ScrollView(this);
-        content = new LinearLayout(this);
+        LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(16), dp(12), dp(16), dp(20));
         content.setBackgroundColor(Color.WHITE);
@@ -85,7 +81,10 @@ public class DashboardActivity extends Activity {
         long totalMs = 0;
         Cursor durations = db.rawQuery("SELECT started_at, ended_at FROM sessions", null);
         long now = System.currentTimeMillis();
-        while (durations.moveToNext()) totalMs += Math.max(0, (durations.isNull(1) ? now : durations.getLong(1)) - durations.getLong(0));
+        while (durations.moveToNext()) {
+            long end = durations.isNull(1) ? now : durations.getLong(1);
+            totalMs += Math.max(0, end - durations.getLong(0));
+        }
         durations.close();
 
         StringBuilder report = new StringBuilder();
@@ -94,7 +93,7 @@ public class DashboardActivity extends Activity {
             .append("\nVisible status observations: ").append(observations)
             .append("\nRecorded session time: ").append(duration(totalMs))
             .append("\n\nPER-CONTACT SUMMARY\n");
-        Cursor perContact = db.rawQuery("SELECT contact, COUNT(*), SUM(CASE WHEN ended_at IS NULL THEN ? ELSE ended_at END - started_at) FROM sessions GROUP BY contact ORDER BY contact COLLATE NOCASE", new String[]{String.valueOf(now)});
+        Cursor perContact = db.rawQuery("SELECT contact, COUNT(*), SUM((CASE WHEN ended_at IS NULL THEN ? ELSE ended_at END) - started_at) FROM sessions GROUP BY contact ORDER BY contact COLLATE NOCASE", new String[]{String.valueOf(now)});
         if (!perContact.moveToFirst()) report.append("No session records yet.\n");
         else do {
             report.append("\n").append(perContact.getString(0)).append("\n  Sessions: ").append(perContact.getInt(1))
@@ -105,8 +104,9 @@ public class DashboardActivity extends Activity {
         report.append("\nRECENT VISIBLE OBSERVATIONS\n");
         Cursor recent = db.rawQuery("SELECT contact, status_text, observed_at FROM presence ORDER BY observed_at DESC LIMIT 30", null);
         if (!recent.moveToFirst()) report.append("No observations recorded yet.\n");
-        else do report.append(date(recent.getLong(2))).append("  ").append(recent.getString(0)).append(" — ").append(recent.getString(1)).append("\n");
-        while (recent.moveToNext());
+        else do {
+            report.append(date(recent.getLong(2))).append("  ").append(recent.getString(0)).append(" — ").append(recent.getString(1)).append("\n");
+        } while (recent.moveToNext());
         recent.close();
         summary.setText(report.toString());
     }
@@ -151,37 +151,45 @@ public class DashboardActivity extends Activity {
         }
     }
 
-    private String jsonExport() throws Exception {
+    private String jsonExport() {
         SQLiteDatabase db = store.getReadableDatabase();
         JSONObject root = new JSONObject();
-        root.put("format", "zawa-presence-history-v1");
-        root.put("generatedAt", isoDate(System.currentTimeMillis()));
-        root.put("collectionMode", "foreground-visible-observations");
         JSONArray sessions = new JSONArray();
         Cursor s = db.rawQuery("SELECT contact, started_at, ended_at FROM sessions ORDER BY started_at", null);
-        while (s.moveToNext()) {
-            JSONObject row = new JSONObject();
-            long start = s.getLong(1), end = s.isNull(2) ? 0 : s.getLong(2);
-            row.put("contact", s.getString(0));
-            row.put("startedAt", isoDate(start));
-            if (end == 0) row.put("endedAt", JSONObject.NULL); else row.put("endedAt", isoDate(end));
-            row.put("durationSeconds", Math.max(0, ((end == 0 ? System.currentTimeMillis() : end) - start) / 1000));
-            sessions.put(row);
+        long now = System.currentTimeMillis();
+        try {
+            root.put("format", "zawa-presence-history-v1");
+            root.put("generatedAt", isoDate(now));
+            root.put("collectionMode", "foreground-visible-observations");
+            while (s.moveToNext()) {
+                JSONObject row = new JSONObject();
+                long start = s.getLong(1);
+                long end = s.isNull(2) ? 0 : s.getLong(2);
+                row.put("contact", s.getString(0));
+                row.put("startedAt", isoDate(start));
+                row.put("endedAt", end == 0 ? JSONObject.NULL : isoDate(end));
+                row.put("durationSeconds", Math.max(0, ((end == 0 ? now : end) - start) / 1000));
+                sessions.put(row);
+            }
+            root.put("sessions", sessions);
+
+            JSONArray observations = new JSONArray();
+            Cursor p = db.rawQuery("SELECT contact, status_kind, status_text, observed_at FROM presence ORDER BY observed_at", null);
+            while (p.moveToNext()) {
+                JSONObject row = new JSONObject();
+                row.put("contact", p.getString(0));
+                row.put("statusKind", p.getString(1));
+                row.put("visibleStatusText", p.getString(2));
+                row.put("observedAt", isoDate(p.getLong(3)));
+                observations.put(row);
+            }
+            p.close();
+            root.put("observations", observations);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        } finally {
+            s.close();
         }
-        s.close();
-        root.put("sessions", sessions);
-        JSONArray observations = new JSONArray();
-        Cursor p = db.rawQuery("SELECT contact, status_kind, status_text, observed_at FROM presence ORDER BY observed_at", null);
-        while (p.moveToNext()) {
-            JSONObject row = new JSONObject();
-            row.put("contact", p.getString(0));
-            row.put("statusKind", p.getString(1));
-            row.put("visibleStatusText", p.getString(2));
-            row.put("observedAt", isoDate(p.getLong(3)));
-            observations.put(row);
-        }
-        p.close();
-        root.put("observations", observations);
         return root.toString(2);
     }
 
@@ -205,7 +213,9 @@ public class DashboardActivity extends Activity {
         for (String h : new String[]{"Contact", "Status kind", "Visible status text", "Observed at"}) cell(x, h);
         x.append("</Row>");
         Cursor p = db.rawQuery("SELECT contact, status_kind, status_text, observed_at FROM presence ORDER BY observed_at", null);
-        while (p.moveToNext()) { x.append("<Row>"); cell(x, p.getString(0)); cell(x, p.getString(1)); cell(x, p.getString(2)); cell(x, isoDate(p.getLong(3))); x.append("</Row>"); }
+        while (p.moveToNext()) {
+            x.append("<Row>"); cell(x, p.getString(0)); cell(x, p.getString(1)); cell(x, p.getString(2)); cell(x, isoDate(p.getLong(3))); x.append("</Row>");
+        }
         p.close();
         return x.append("</Table></Worksheet></Workbook>").toString();
     }
