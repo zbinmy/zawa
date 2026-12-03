@@ -1,260 +1,209 @@
 package com.zawa.app;
 
 import android.app.Activity;
-import android.app.AlertDialog;
-import android.os.Bundle;
-import android.graphics.Color;
 import android.content.Intent;
-import android.net.Uri;
-import android.provider.OpenableColumns;
-import android.view.Gravity;
-import android.view.View;
-import android.webkit.CookieManager;
-import android.webkit.WebChromeClient;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
-import android.widget.*;
 import android.database.Cursor;
-import android.database.sqlite.SQLiteDatabase;
-import android.database.sqlite.SQLiteOpenHelper;
+import android.database.sqlite.*;
 import android.content.ContentValues;
-import org.json.JSONArray;
-import org.json.JSONObject;
-import java.io.OutputStream;
-import java.io.OutputStreamWriter;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.net.URLEncoder;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.webkit.*;
+import android.view.Gravity;
+import android.widget.*;
+import org.json.JSONTokener;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.Locale;
+import java.util.*;
 
 public class MainActivity extends Activity {
-    private static final int EXPORT_REQUEST = 41;
+    private static final int EXPORT = 41;
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private Store store;
-    private EditText contactName, phoneInput, messageInput, apiKey, promptInput;
-    private TextView historyView, statusView;
-    private WebView webView;
+    private WebView web;
+    private EditText contact;
+    private CheckBox consent;
+    private TextView status, history;
+    private boolean running;
+    private String selected = "", lastKey = "";
+    private final Runnable poll = new Runnable() {
+        @Override public void run() {
+            if (!running || web == null) return;
+            web.evaluateJavascript("(function(){var h=document.querySelector('header');return h?h.innerText:'';})()", value -> {
+                if (!running || value == null) return;
+                try { Object decoded = new JSONTokener(value).nextValue(); inspectHeader(decoded == null ? "" : decoded.toString()); }
+                catch (Exception e) { status.setText("Waiting for WhatsApp chat header…"); }
+            });
+            handler.postDelayed(this, 3000);
+        }
+    };
 
-    @Override public void onCreate(Bundle state) {
-        super.onCreate(state);
+    @Override public void onCreate(Bundle b) {
+        super.onCreate(b);
         store = new Store();
         CookieManager.getInstance().setAcceptCookie(true);
-        buildScreen();
-        refreshHistory();
+        buildUi();
+        refresh();
     }
 
     private int dp(int n) { return (int)(n * getResources().getDisplayMetrics().density); }
-
-    private TextView heading(String value, int size) {
-        TextView t = new TextView(this);
-        t.setText(value); t.setTextSize(size); t.setTextColor(Color.rgb(25,35,45));
-        t.setPadding(0, dp(12), 0, dp(5));
-        return t;
+    private TextView heading(String s, int size) {
+        TextView t = new TextView(this); t.setText(s); t.setTextSize(size);
+        t.setTextColor(Color.rgb(25,35,45)); t.setPadding(0,dp(10),0,dp(5)); return t;
+    }
+    private Button button(String s, Runnable r) {
+        Button b = new Button(this); b.setText(s); b.setOnClickListener(v -> r.run()); return b;
     }
 
-    private Button button(String label, Runnable action) {
-        Button b = new Button(this); b.setText(label);
-        b.setOnClickListener(v -> action.run()); return b;
-    }
-
-    private void buildScreen() {
+    private void buildUi() {
         ScrollView scroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(12), dp(16), dp(18));
-        root.setBackgroundColor(Color.WHITE);
-        scroll.addView(root);
-
-        root.addView(heading("Zawa", 26));
+        LinearLayout root = new LinearLayout(this); root.setOrientation(1);
+        root.setPadding(dp(14),dp(10),dp(14),dp(16)); root.setBackgroundColor(Color.WHITE); scroll.addView(root);
+        root.addView(heading("Zawa Presence Monitor",24));
         TextView intro = new TextView(this);
-        intro.setText("WhatsApp companion • private local contact notes • message drafting");
+        intro.setText("Visible WhatsApp Web presence observations • local session history • CSV export");
         intro.setTextSize(13); intro.setTextColor(Color.DKGRAY); root.addView(intro);
-
-        root.addView(heading("Contact", 18));
-        contactName = new EditText(this); contactName.setSingleLine(true);
-        contactName.setHint("Contact name / label"); root.addView(contactName);
-        phoneInput = new EditText(this); phoneInput.setSingleLine(true);
-        phoneInput.setHint("International number, e.g. 9715XXXXXXXX");
-        phoneInput.setInputType(3); root.addView(phoneInput);
-        root.addView(button("Save contact", () -> saveContact()));
-
-        root.addView(heading("Message composer", 18));
-        messageInput = new EditText(this); messageInput.setHint("Write or edit your message");
-        messageInput.setMinLines(3); messageInput.setGravity(Gravity.TOP); root.addView(messageInput);
-        root.addView(button("Open draft in WhatsApp", () -> openDraft()));
-
-        root.addView(heading("AI drafting (optional)", 18));
-        apiKey = new EditText(this); apiKey.setSingleLine(true);
-        apiKey.setHint("OpenAI API key (used for this request only)");
-        apiKey.setInputType(129); root.addView(apiKey);
-        promptInput = new EditText(this); promptInput.setHint("Instruction, e.g. Make this shorter and natural");
-        promptInput.setMinLines(2); promptInput.setGravity(Gravity.TOP); root.addView(promptInput);
-        root.addView(button("Generate draft", () -> generateDraft()));
-
-        root.addView(heading("Private activity notes", 18));
-        TextView disclaimer = new TextView(this);
-        disclaimer.setText("Events are recorded only when you enter them. Zawa does not secretly track contacts or claim to read WhatsApp presence in the background.");
-        disclaimer.setTextSize(12); disclaimer.setTextColor(Color.DKGRAY); root.addView(disclaimer);
-        root.addView(button("Record a note / event", () -> recordEvent()));
-        root.addView(button("Export history as CSV (Excel-compatible)", () -> exportHistory()));
-        historyView = new TextView(this); historyView.setTextSize(13);
-        historyView.setTextColor(Color.DKGRAY); historyView.setPadding(0,dp(8),0,dp(8));
-        root.addView(historyView);
-        statusView = new TextView(this); statusView.setTextSize(12);
-        statusView.setTextColor(Color.GRAY); root.addView(statusView);
-
-        root.addView(heading("WhatsApp Web (if supported by your device)", 18));
-        TextView webNote = new TextView(this);
-        webNote.setText("WhatsApp may block embedded WebViews. If login does not load, use the WhatsApp app or open web.whatsapp.com in Chrome. Message drafts use the official wa.me link.");
-        webNote.setTextSize(12); webNote.setTextColor(Color.DKGRAY); root.addView(webNote);
-        webView = new WebView(this);
-        WebSettings settings = webView.getSettings();
-        settings.setJavaScriptEnabled(true); settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(true); settings.setLoadsImagesAutomatically(true);
-        settings.setJavaScriptCanOpenWindowsAutomatically(false);
-        settings.setSupportMultipleWindows(false);
-        settings.setUserAgentString("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36");
-        webView.setWebViewClient(new WebViewClient());
-        webView.setWebChromeClient(new WebChromeClient());
-        root.addView(webView, new LinearLayout.LayoutParams(-1, dp(480)));
-        root.addView(button("Reload WhatsApp Web", () -> webView.reload()));
-        setContentView(scroll);
-        webView.loadUrl("https://web.whatsapp.com/");
+        root.addView(heading("Consent and contact",18));
+        consent = new CheckBox(this);
+        consent.setText("I have explicit permission from this contact to record their WhatsApp presence.");
+        root.addView(consent);
+        contact = new EditText(this); contact.setSingleLine(true);
+        contact.setHint("Exact contact name shown in the open WhatsApp chat"); root.addView(contact);
+        root.addView(button("Start monitoring this open chat",this::start));
+        root.addView(button("Stop monitoring",this::stop));
+        status = new TextView(this);
+        status.setText("Stopped. Log in to WhatsApp Web, open the permitted contact's chat, then start monitoring.");
+        status.setTextSize(13); status.setTextColor(Color.DKGRAY); status.setPadding(0,dp(8),0,dp(8)); root.addView(status);
+        root.addView(heading("Recorded history",18));
+        root.addView(button("Refresh history",this::refresh));
+        root.addView(button("Export sessions and presence as CSV",this::export));
+        history = new TextView(this); history.setTextSize(12); history.setTextColor(Color.DKGRAY);
+        history.setPadding(0,dp(6),0,dp(10)); root.addView(history);
+        root.addView(heading("WhatsApp Web",18));
+        TextView note = new TextView(this);
+        note.setText("Reads only the open chat header's visible status text. It does not read message bodies, contacts, media, or typing content. WhatsApp may block embedded WebViews or change its page structure. Monitoring runs only while this screen is open; it is not a hidden background service.");
+        note.setTextSize(12); note.setTextColor(Color.DKGRAY); root.addView(note);
+        web = new WebView(this);
+        WebSettings ws = web.getSettings(); ws.setJavaScriptEnabled(true); ws.setDomStorageEnabled(true);
+        ws.setDatabaseEnabled(true); ws.setLoadsImagesAutomatically(true);
+        ws.setJavaScriptCanOpenWindowsAutomatically(false); ws.setSupportMultipleWindows(false);
+        ws.setUserAgentString("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36");
+        web.setWebViewClient(new WebViewClient()); web.setWebChromeClient(new WebChromeClient());
+        root.addView(web,new LinearLayout.LayoutParams(-1,dp(520)));
+        root.addView(button("Reload WhatsApp Web",() -> web.reload()));
+        setContentView(scroll); web.loadUrl("https://web.whatsapp.com/");
     }
 
-    private String cleanPhone() { return phoneInput.getText().toString().replaceAll("[^0-9]", ""); }
-
-    private void saveContact() {
-        String phone = cleanPhone();
-        if (phone.length() < 7) { toast("Enter a valid international number."); return; }
-        ContentValues v = new ContentValues();
-        v.put("phone", phone); v.put("name", contactName.getText().toString().trim());
-        v.put("created_at", System.currentTimeMillis());
-        store.getWritableDatabase().insertWithOnConflict("contacts", null, v, SQLiteDatabase.CONFLICT_REPLACE);
-        toast("Contact saved locally."); refreshHistory();
+    private void start() {
+        String name = contact.getText().toString().trim();
+        if (!consent.isChecked()) { toast("Explicit permission is required before monitoring."); return; }
+        if (name.isEmpty()) { toast("Enter the exact contact name shown in the open chat."); return; }
+        selected = name; lastKey = ""; running = true;
+        status.setText("Monitoring " + selected + " while this screen remains open. Open the matching chat.");
+        handler.removeCallbacks(poll); handler.post(poll);
+    }
+    private void stop() {
+        running = false; handler.removeCallbacks(poll);
+        if (status != null) status.setText("Monitoring stopped. Recorded observations remain in local history.");
     }
 
-    private void openDraft() {
-        String phone = cleanPhone();
-        if (phone.length() < 7) { toast("Enter a valid international number."); return; }
-        try {
-            String url = "https://wa.me/" + phone + "?text=" +
-                URLEncoder.encode(messageInput.getText().toString(), "UTF-8");
-            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-            try { i.setPackage("com.whatsapp"); startActivity(i); }
-            catch (Exception e) { i.setPackage(null); startActivity(i); }
-        } catch (Exception e) { toast("Could not open WhatsApp."); }
+    private void inspectHeader(String header) {
+        if (header == null || !header.toLowerCase(Locale.ROOT).contains(selected.toLowerCase(Locale.ROOT))) {
+            status.setText("Waiting for the open chat to match: " + selected); return;
+        }
+        String found = "";
+        for (String line : header.split("\\r?\\n")) {
+            String s = line.trim(), l = s.toLowerCase(Locale.ROOT);
+            if (l.equals("online") || l.contains("last seen") || l.contains("typing") ||
+                l.contains("recording") || l.equals("en línea") || l.equals("en ligne") ||
+                l.equals("in linea") || l.equals("çevrimiçi")) { found = s; break; }
+        }
+        if (found.isEmpty()) { status.setText("Chat matched; no recognized status is visible in its header."); return; }
+        String l = found.toLowerCase(Locale.ROOT);
+        String kind = (l.equals("online") || l.equals("en línea") || l.equals("en ligne") ||
+            l.equals("in linea") || l.equals("çevrimiçi")) ? "online" :
+            (l.contains("last seen") ? "last_seen" :
+            (l.contains("typing") || l.contains("recording") ? "activity" : "other"));
+        String key = selected + "|" + kind + "|" + found;
+        if (!key.equals(lastKey)) {
+            lastKey = key; savePresence(selected,kind,found);
+            if (kind.equals("online")) openSession(selected);
+            if (kind.equals("last_seen")) closeSession(selected);
+            refresh();
+        }
+        status.setText("Monitoring " + selected + " — " + found + " (visible header observation)");
     }
 
-    private void generateDraft() {
-        String key = apiKey.getText().toString().trim();
-        String prompt = promptInput.getText().toString().trim();
-        String current = messageInput.getText().toString();
-        if (key.isEmpty() || prompt.isEmpty()) { toast("Enter your API key and drafting instruction."); return; }
-        statusView.setText("Generating draft…");
-        new Thread(() -> {
-            HttpURLConnection c = null;
-            try {
-                URL u = new URL("https://api.openai.com/v1/chat/completions");
-                c = (HttpURLConnection)u.openConnection();
-                c.setRequestMethod("POST"); c.setConnectTimeout(20000); c.setReadTimeout(30000);
-                c.setDoOutput(true); c.setRequestProperty("Authorization", "Bearer " + key);
-                c.setRequestProperty("Content-Type", "application/json");
-                JSONObject body = new JSONObject(); body.put("model", "gpt-4o-mini");
-                JSONArray messages = new JSONArray();
-                messages.put(new JSONObject().put("role","system").put("content","You help draft concise, natural messages. Return only the proposed message. Never send messages."));
-                messages.put(new JSONObject().put("role","user").put("content", prompt + "\n\nCurrent draft:\n" + current));
-                body.put("messages", messages);
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                try (OutputStream os = c.getOutputStream()) { os.write(bytes); }
-                int code = c.getResponseCode();
-                java.io.InputStream in = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-                java.util.Scanner scanner = new java.util.Scanner(in, "UTF-8").useDelimiter("\\A");
-                String response = scanner.hasNext() ? scanner.next() : "";
-                if (code < 200 || code >= 300) throw new Exception("API error " + code + ": " + response);
-                JSONObject parsed = new JSONObject(response);
-                String result = parsed.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
-                runOnUiThread(() -> { messageInput.setText(result); statusView.setText("Draft generated. Review and edit it before opening WhatsApp."); });
-            } catch (Exception e) {
-                String error = e.getMessage() == null ? "Unknown error" : e.getMessage();
-                runOnUiThread(() -> statusView.setText("Draft failed: " + error));
-            } finally { if (c != null) c.disconnect(); }
-        }).start();
+    private void savePresence(String who,String kind,String text) {
+        ContentValues v = new ContentValues(); v.put("contact",who); v.put("status_kind",kind);
+        v.put("status_text",text); v.put("observed_at",System.currentTimeMillis());
+        store.getWritableDatabase().insert("presence",null,v);
     }
-
-    private void recordEvent() {
-        String phone = cleanPhone();
-        if (phone.length() < 7) { toast("Enter a contact number first."); return; }
-        final EditText note = new EditText(this); note.setHint("Event / note (e.g. called, met, message sent)");
-        new AlertDialog.Builder(this).setTitle("Record a private note")
-            .setView(note).setNegativeButton("Cancel", null)
-            .setPositiveButton("Save", (d,w) -> {
-                ContentValues v = new ContentValues(); v.put("phone", phone);
-                v.put("event", note.getText().toString().trim());
-                v.put("created_at", System.currentTimeMillis());
-                store.getWritableDatabase().insert("events", null, v);
-                refreshHistory();
-            }).show();
-    }
-
-    private void refreshHistory() {
-        if (historyView == null) return;
-        StringBuilder out = new StringBuilder("Saved contacts and recent notes:\n");
-        Cursor contacts = store.getReadableDatabase().rawQuery("SELECT phone,name FROM contacts ORDER BY created_at DESC", null);
-        while (contacts.moveToNext()) out.append("• ").append(contacts.getString(1)).append("  ").append(contacts.getString(0)).append("\n");
-        contacts.close();
-        Cursor events = store.getReadableDatabase().rawQuery("SELECT phone,event,created_at FROM events ORDER BY created_at DESC LIMIT 30", null);
-        while (events.moveToNext()) out.append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date(events.getLong(2))))
-            .append("  ").append(events.getString(0)).append(" — ").append(events.getString(1)).append("\n");
-        events.close(); historyView.setText(out.toString());
-    }
-
-    private void exportHistory() {
-        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE); i.setType("text/csv");
-        i.putExtra(Intent.EXTRA_TITLE, "zawa-history.csv");
-        startActivityForResult(i, EXPORT_REQUEST);
-    }
-
-    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == EXPORT_REQUEST && resultCode == RESULT_OK && data != null) {
-            try (OutputStream os = getContentResolver().openOutputStream(data.getData());
-                 OutputStreamWriter w = new OutputStreamWriter(os, StandardCharsets.UTF_8)) {
-                w.write("type,phone,name_or_event,timestamp\r\n");
-                Cursor c = store.getReadableDatabase().rawQuery("SELECT phone,name,created_at FROM contacts", null);
-                while (c.moveToNext()) w.write("contact," + csv(c.getString(0)) + "," + csv(c.getString(1)) + "," + csv(date(c.getLong(2))) + "\r\n");
-                c.close();
-                Cursor e = store.getReadableDatabase().rawQuery("SELECT phone,event,created_at FROM events ORDER BY created_at", null);
-                while (e.moveToNext()) w.write("event," + csv(e.getString(0)) + "," + csv(e.getString(1)) + "," + csv(date(e.getLong(2))) + "\r\n");
-                e.close(); w.flush(); toast("CSV export saved.");
-            } catch (Exception ex) { toast("Export failed: " + ex.getMessage()); }
+    private void openSession(String who) {
+        Cursor c = store.getReadableDatabase().rawQuery(
+            "SELECT id FROM sessions WHERE contact=? AND ended_at IS NULL LIMIT 1",new String[]{who});
+        boolean exists = c.moveToFirst(); c.close();
+        if (!exists) {
+            ContentValues v = new ContentValues(); v.put("contact",who); v.put("started_at",System.currentTimeMillis());
+            store.getWritableDatabase().insert("sessions",null,v);
         }
     }
-
-    private String date(long t) { return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(t)); }
-    private String csv(String s) { if (s == null) return ""; return "\"" + s.replace("\"", "\"\"") + "\""; }
-    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
-
-    @Override public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) webView.goBack(); else super.onBackPressed();
+    private void closeSession(String who) {
+        ContentValues v = new ContentValues(); v.put("ended_at",System.currentTimeMillis());
+        store.getWritableDatabase().update("sessions",v,"contact=? AND ended_at IS NULL",new String[]{who});
     }
 
-    @Override protected void onDestroy() {
-        if (webView != null) { webView.stopLoading(); webView.destroy(); }
-        if (store != null) store.close();
-        super.onDestroy();
+    private void refresh() {
+        if (history == null) return;
+        SQLiteDatabase db = store.getReadableDatabase();
+        Cursor a = db.rawQuery("SELECT COUNT(*) FROM sessions",null); int sc = a.moveToFirst()?a.getInt(0):0; a.close();
+        Cursor b = db.rawQuery("SELECT COUNT(*) FROM presence",null); int pc = b.moveToFirst()?b.getInt(0):0; b.close();
+        StringBuilder out = new StringBuilder("Sessions: "+sc+"   Presence observations: "+pc+"\n\nRecent observations:\n");
+        Cursor c = db.rawQuery("SELECT contact,status_kind,status_text,observed_at FROM presence ORDER BY observed_at DESC LIMIT 25",null);
+        while(c.moveToNext()) out.append(date(c.getLong(3))).append("  ").append(c.getString(0))
+            .append(" — ").append(c.getString(2)).append(" [").append(c.getString(1)).append("]\n");
+        c.close(); history.setText(out.toString());
     }
+
+    private void export() {
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT); i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("text/csv"); i.putExtra(Intent.EXTRA_TITLE,"zawa-presence-history.csv");
+        startActivityForResult(i,EXPORT);
+    }
+    @Override protected void onActivityResult(int req,int result,Intent data) {
+        super.onActivityResult(req,result,data);
+        if(req!=EXPORT || result!=RESULT_OK || data==null) return;
+        try(OutputStream os=getContentResolver().openOutputStream(data.getData());
+            OutputStreamWriter w=new OutputStreamWriter(os,StandardCharsets.UTF_8)) {
+            w.write("record_type,contact,status_kind,status_text,started_at,ended_at,duration_seconds,observed_at\r\n");
+            Cursor s=store.getReadableDatabase().rawQuery("SELECT contact,started_at,ended_at FROM sessions ORDER BY started_at",null);
+            while(s.moveToNext()) {
+                long st=s.getLong(1), en=s.isNull(2)?0:s.getLong(2);
+                w.write("session,"+csv(s.getString(0))+",,,"+csv(date(st))+","+(en==0?"":csv(date(en)))+","+(en==0?"":String.valueOf((en-st)/1000))+",\r\n");
+            } s.close();
+            Cursor p=store.getReadableDatabase().rawQuery("SELECT contact,status_kind,status_text,observed_at FROM presence ORDER BY observed_at",null);
+            while(p.moveToNext()) w.write("presence,"+csv(p.getString(0))+","+csv(p.getString(1))+","+csv(p.getString(2))+",,,,"+csv(date(p.getLong(3)))+"\r\n");
+            p.close(); w.flush(); toast("CSV export saved.");
+        } catch(Exception e) { toast("Export failed: "+e.getMessage()); }
+    }
+
+    private String date(long t) { return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss",Locale.US).format(new Date(t)); }
+    private String csv(String s) { return s==null?"":"\""+s.replace("\"","\"\"")+"\""; }
+    private void toast(String s) { Toast.makeText(this,s,Toast.LENGTH_LONG).show(); }
+    @Override protected void onPause() { super.onPause(); stop(); }
+    @Override public void onBackPressed() { if(web!=null && web.canGoBack()) web.goBack(); else super.onBackPressed(); }
+    @Override protected void onDestroy() { stop(); if(web!=null){web.stopLoading();web.destroy();} if(store!=null)store.close(); super.onDestroy(); }
 
     private class Store extends SQLiteOpenHelper {
-        Store() { super(MainActivity.this, "zawa-local.db", null, 1); }
+        Store() { super(MainActivity.this,"zawa-presence.db",null,1); }
         @Override public void onCreate(SQLiteDatabase db) {
-            db.execSQL("CREATE TABLE contacts(phone TEXT PRIMARY KEY, name TEXT, created_at INTEGER)");
-            db.execSQL("CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, event TEXT, created_at INTEGER)");
+            db.execSQL("CREATE TABLE sessions(id INTEGER PRIMARY KEY AUTOINCREMENT,contact TEXT NOT NULL,started_at INTEGER NOT NULL,ended_at INTEGER)");
+            db.execSQL("CREATE TABLE presence(id INTEGER PRIMARY KEY AUTOINCREMENT,contact TEXT NOT NULL,status_kind TEXT NOT NULL,status_text TEXT NOT NULL,observed_at INTEGER NOT NULL)");
+            db.execSQL("CREATE INDEX idx_presence_contact_time ON presence(contact,observed_at)");
+            db.execSQL("CREATE INDEX idx_sessions_contact_time ON sessions(contact,started_at)");
         }
-        @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) { }
+        @Override public void onUpgrade(SQLiteDatabase db,int oldVersion,int newVersion) { }
     }
 }
